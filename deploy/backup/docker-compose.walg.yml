@@ -1,0 +1,27 @@
+# Apply only to Postgres after the local-spool trial and owner approval.
+# All future manual Postgres compose commands must include this override.
+services:
+  postgres:
+    build:
+      # Compose resolves override paths relative to the first -f file (deploy/).
+      context: ..
+      dockerfile: deploy/backup/postgres.Dockerfile
+    image: chatwoot-postgres:pg16-walg-3.0.8
+    command:
+      - postgres
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=300s
+      - -c
+      - archive_command=wal-g wal-push %p && touch /var/lib/wal-g-spool/.ready/%f
+    environment:
+      WALG_FILE_PREFIX: /var/lib/wal-g-spool/walg
+      WALG_DELTA_MAX_STEPS: "0"
+    volumes:
+      - /var/lib/support-backup/spool:/var/lib/wal-g-spool
+
+secrets:
+  postgres_password: {file: /etc/support/secrets/postgres_password}
+  # Must be readable by uid 999 (postgres) in the container: root:999, mode 0640.
+  walg_gcs: {file: /etc/support/secrets/walg_gcs}

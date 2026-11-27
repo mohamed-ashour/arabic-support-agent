@@ -1,0 +1,30 @@
+{
+  "displayName": "Support agent: daily digest",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "The agent logged its daily digest",
+      "conditionMatchedLog": {
+        "filter": "logName=\"projects/your-project/logs/support-agent\" AND jsonPayload.event=\"daily_digest\"",
+        "labelExtractors": {
+          "day": "EXTRACT(jsonPayload.day)",
+          "messages": "EXTRACT(jsonPayload.messages)",
+          "outcomes": "EXTRACT(jsonPayload.outcomes)",
+          "failure_rate": "EXTRACT(jsonPayload.failure_rate)",
+          "p95": "EXTRACT(jsonPayload.p95_seconds)",
+          "spend": "EXTRACT(jsonPayload.spend_usd)",
+          "handoffs": "EXTRACT(jsonPayload.handoffs)",
+          "capabilities": "EXTRACT(jsonPayload.missing_capabilities)",
+          "versions": "EXTRACT(jsonPayload.versions)"
+        }
+      }
+    }
+  ],
+  "alertStrategy": {"notificationRateLimit": {"period": "300s"}, "autoClose": "1800s"},
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "Support agent digest ${log.extracted_label.day}",
+    "content": "**Support agent — ${log.extracted_label.day} (Saudi time)**\n\n- Customer messages: ${log.extracted_label.messages}\n- Outcomes: ${log.extracted_label.outcomes}\n- Model/tool failure rate: ${log.extracted_label.failure_rate}\n- p95 reply time: ${log.extracted_label.p95} s\n- Model spend: ${log.extracted_label.spend} USD\n- Handoff reasons: ${log.extracted_label.handoffs}\n- Missing capabilities: ${log.extracted_label.capabilities}\n- Versions → endpoints: ${log.extracted_label.versions}\n\nThis arrives once a day after 07:00. **If it has not arrived by 09:00, the agent or its logging is down**: see the repository README."
+  },
+  "notificationChannels": ["CHANNEL"]
+}

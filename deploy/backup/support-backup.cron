@@ -1,0 +1,6 @@
+# Install in /etc/cron.d only after isolated restore and owner-email alert proof.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+
+0 21 * * * root /usr/local/sbin/postgres-backup >>/var/log/support-backup/postgres.log 2>&1
+*/15 * * * * root /usr/local/sbin/backup-check >>/var/log/support-backup/checker.log 2>&1

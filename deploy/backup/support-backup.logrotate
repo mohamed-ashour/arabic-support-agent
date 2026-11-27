@@ -1,0 +1,10 @@
+/var/log/support-backup/*.log {
+    daily
+    maxsize 10M
+    rotate 7
+    compress
+    missingok
+    notifempty
+    su root root
+    create 0600 root root
+}

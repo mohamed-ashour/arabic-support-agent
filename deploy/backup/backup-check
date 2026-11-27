@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Run every 15 minutes on the support VM. The existing production MySQL checker
+# runs through a dedicated forced-command SSH key; it cannot modify the server.
+# Both failure paths reach the existing owner email alert policy via Cloud Logging.
+set -uo pipefail
+
+readonly KEY=/etc/support/backup-probe.key
+readonly KNOWN_HOSTS=/etc/support/backup-probe.known_hosts
+readonly LOG=support-agent
+readonly PROJECT=your-project
+fail=0
+
+if ! /usr/local/sbin/postgres-check; then
+  echo 'Postgres backup check failed' >&2
+  fail=1
+fi
+if ! ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    -o ConnectTimeout=10 backup_probe@203.0.113.20 check; then
+  echo 'production MySQL backup check failed or could not be reached' >&2
+  fail=1
+fi
+
+if (( fail )); then
+  # The alert policy matches severity=ALERT on this log. No customer content is sent.
+  if ! gcloud logging write "$LOG" \
+      '{"event":"alert","severity":"ALERT","kind":"backup_failure","conversation_id":0,"version":"backup-check"}' \
+      --payload-type=json --severity=ALERT --project "$PROJECT" >/dev/null; then
+    echo 'Cloud Logging rejected the backup alert' >&2
+  fi
+fi
+exit "$fail"

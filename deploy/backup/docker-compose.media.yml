@@ -1,0 +1,12 @@
+# Apply when Chatwoot's ACTIVE_STORAGE_SERVICE switches to google. Existing
+# ActiveStorage blobs keep their persisted local service and the local volume.
+services:
+  rails:
+    # Retention writes immutable restore exclusions with the create-only key.
+    secrets: [chatwoot_gcs, walg_gcs]
+  sidekiq:
+    secrets: [chatwoot_gcs]
+
+secrets:
+  chatwoot_gcs: {file: /etc/support/secrets/chatwoot_gcs}
+  walg_gcs: {file: /etc/support/secrets/walg_gcs}

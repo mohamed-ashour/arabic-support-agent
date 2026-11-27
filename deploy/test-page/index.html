@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>اختبار مساعد الأكاديمية</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem;
+           background: #fff; color: #1a1a1a; line-height: 1.7; }
+    code { background: #f2f2f2; padding: 0 .3em; }
+  </style>
+</head>
+<body>
+  <h1>صفحة اختبار داخلية</h1>
+  <p>هذه الصفحة للاختبار فقط وليست على موقع الأكاديمية. كل رسالة من الأداة هنا تصل للمساعد
+     كمسودة ملاحظة خاصة داخل Chatwoot.</p>
+  <p>الأداة في الزاوية. أزرار محاكاة تسجيل الدخول (بدون موقع الأكاديمية):</p>
+  <p>
+    <button type="button" onclick="identify('a')">دخول كطالب أ</button>
+    <button type="button" onclick="identify('b')">دخول كطالب ب</button>
+    <button type="button" onclick="logout()">تسجيل خروج (reset)</button>
+  </p>
+  <p id="who">الحالة: زائر مجهول</p>
+  <script>
+    // WEBSITE_TOKEN and TEST_IDENTIFIER_HASH are filled in on the VM at install time; neither is a
+    // secret in the browser sense, but the page is behind basic auth regardless.
+    window.chatwootSettings = { locale: "ar", position: "left", type: "standard" };
+    (function (d, t) {
+      var BASE_URL = "https://support.example.com";
+      var g = d.createElement(t), s = d.getElementsByTagName(t)[0];
+      g.src = BASE_URL + "/packs/js/sdk.js";
+      g.async = true;
+      s.parentNode.insertBefore(g, s);
+      g.onload = function () {
+        window.chatwootSDK.run({ websiteToken: "WEBSITE_TOKEN", baseUrl: BASE_URL });
+      };
+    })(document, "script");
+    // Hashes are HMAC-SHA256(inbox hmac token, identifier), rendered on the VM; the token itself
+    // never reaches the page. This mimics what Laravel will do on the real website.
+    var TEST_USERS = {
+      a: { id: "tracer-test-student-a", name: "طالب تجريبي أ", hash: "HASH_A" },
+      b: { id: "tracer-test-student-b", name: "طالب تجريبي ب", hash: "HASH_B" }
+    };
+    function show(text) { document.getElementById("who").textContent = "الحالة: " + text; }
+    function identify(key) {
+      var u = TEST_USERS[key];
+      window.$chatwoot.setUser(u.id, { name: u.name, identifier_hash: u.hash });
+      show("مسجّل كـ " + u.name);
+    }
+    function logout() { window.$chatwoot.reset(); show("زائر مجهول (بعد reset)"); }
+  </script>
+</body>
+</html>

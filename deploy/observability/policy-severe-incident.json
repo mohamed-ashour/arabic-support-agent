@@ -1,0 +1,25 @@
+{
+  "displayName": "Support agent: suspected severe incident",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Suspected disclosure or wrong money/accreditation claim",
+      "conditionMatchedLog": {
+        "filter": "logName=\"projects/your-project/logs/support-agent\" AND jsonPayload.kind=\"severe_incident\"",
+        "labelExtractors": {
+          "suspected": "EXTRACT(jsonPayload.suspected)",
+          "conversation": "EXTRACT(jsonPayload.conversation_id)",
+          "version": "EXTRACT(jsonPayload.version)"
+        }
+      }
+    }
+  ],
+  "alertStrategy": {"notificationRateLimit": {"period": "300s"}, "autoClose": "3600s"},
+  "severity": "CRITICAL",
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "SEVERE: support agent suspected ${log.extracted_label.suspected}",
+    "content": "**Suspected severe incident: `${log.extracted_label.suspected}`** in Chatwoot conversation ${log.extracted_label.conversation} (agent version ${log.extracted_label.version}).\n\n- `disclosure`: a national-ID pattern was in a reply. The reply was withheld and the case handed off.\n- `wrong_claim`: the customer says an earlier answer about a price, discount, payment or accreditation was wrong.\n\nThe bot was NOT paused automatically. Decide now whether to turn the kill switch off, then read the conversation. Runbook: the repository README."
+  },
+  "notificationChannels": ["CHANNEL"]
+}

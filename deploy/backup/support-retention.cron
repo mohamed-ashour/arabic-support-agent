@@ -1,0 +1,5 @@
+# Install only after the synthetic expiry, removal and replay proofs.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+
+0 2 * * * root python3 /srv/support/deploy/retention/conversations.py --expire --execute >>/var/log/support-backup/retention.log 2>&1 || gcloud logging write support-agent '{"event":"alert","severity":"ALERT","kind":"retention_failure","conversation_id":0,"version":"retention"}' --payload-type=json --severity=ALERT --project=your-project >>/var/log/support-backup/retention.log 2>&1

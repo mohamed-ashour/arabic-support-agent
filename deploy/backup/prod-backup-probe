@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Forced command for backup_probe's single SSH key on platform-prod.
+set -Eeuo pipefail
+[[ "${SSH_ORIGINAL_COMMAND:-}" == check ]] || exit 64
+exec sudo -n /usr/local/sbin/backup-check

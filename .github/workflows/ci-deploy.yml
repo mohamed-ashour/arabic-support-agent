@@ -1,0 +1,97 @@
+name: CI and deploy
+
+# Tests on every push and pull request. A passing main push deploys the agent only
+# when it changes agent runtime files; backup, retention and documentation pushes do not.
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # The runtime image's Python, so the suite runs on exactly what production runs.
+    container: python:3.12.11-slim-bookworm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build the runtime image
+        run: docker build -f deploy/Dockerfile --build-arg AGENT_VERSION=${{ github.sha }} -t support-agent:ci .
+      - name: The image starts and reports its version
+        run: |
+          docker run --rm --entrypoint python support-agent:ci -c \
+            "import agent.service, agent.telemetry, agent.media, os; assert os.environ['AGENT_VERSION'] == '${{ github.sha }}'"
+
+  postgres-backup-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build pinned PostgreSQL and WAL-G image
+        run: docker build -f deploy/backup/postgres.Dockerfile -t chatwoot-postgres:ci .
+      - name: WAL-G starts in the PostgreSQL image
+        run: docker run --rm --entrypoint wal-g chatwoot-postgres:ci --version
+
+  agent_changes:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.detect.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Check files changed by this push
+        id: detect
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            deploy=true
+          else
+            deploy="$(git diff --name-only -z "$BEFORE" "$GITHUB_SHA" | python3 .github/scripts/agent_deploy_needed.py)"
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    # Skipped unless the repository defines a DEPLOY_HOST variable (and the deploy secrets).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.agent_changes.outputs.deploy == 'true' && vars.DEPLOY_HOST != ''
+    # The backup image is checked separately; it must not block an unrelated agent release.
+    needs: [test, image, agent_changes]
+    runs-on: ubuntu-latest
+    environment: production
+    # One deploy at a time; a newer push waits rather than cancelling one mid-switch.
+    concurrency:
+      group: support-agent-production
+      cancel-in-progress: false
+    steps:
+      - name: Configure pinned SSH identity
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/support-deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/support-deploy ~/.ssh/known_hosts
+      - name: Deploy this exact main commit
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: >-
+          ssh -i ~/.ssh/support-deploy
+          -o IdentitiesOnly=yes
+          -o StrictHostKeyChecking=yes
+          -o BatchMode=yes
+          "github_deploy@$DEPLOY_HOST"
+          "deploy ${{ github.sha }}"

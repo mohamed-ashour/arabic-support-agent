@@ -1,0 +1,120 @@
+# Production stack on support-prod. Run from /srv/support:
+#   docker compose --env-file /etc/support/compose.env -f deploy/docker-compose.yml up -d
+#
+# Only Chatwoot's Rails port is published, and only on 127.0.0.1 for the host nginx. Postgres,
+# Redis and the agent service are reachable on the Docker network alone.
+
+x-chatwoot: &chatwoot
+  # Pinned. The design was source-verified on v4.17.1 (research/03) and re-checked on v4.18.0,
+  # which fixes the 500 on a bot fetching a team-assigned conversation (PR #15612). Any later
+  # upgrade needs a fresh restore-proven backup first.
+  image: chatwoot/chatwoot:v4.18.0
+  env_file: /etc/support/chatwoot.env
+  environment:
+    NODE_ENV: production
+    RAILS_ENV: production
+    INSTALLATION_ENV: docker
+  volumes:
+    - chatwoot_storage:/app/storage
+  depends_on: [postgres, redis]
+  restart: always
+
+services:
+  rails:
+    <<: *chatwoot
+    entrypoint: docker/entrypoints/rails.sh
+    command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  sidekiq:
+    <<: *chatwoot
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: always
+    environment:
+      # Chatwoot's production database is chatwoot_production; db:chatwoot_prepare creates it.
+      POSTGRES_DB: chatwoot_production
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7.4.5-alpine
+    restart: always
+    # AOF every second and noeviction: Sidekiq requires it, or queued jobs vanish silently.
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --appendfsync everysec --maxmemory 1gb
+        --maxmemory-policy noeviction --requirepass "$$(cat /run/secrets/redis_password)"
+    secrets: [redis_password]
+    volumes:
+      - redis_data:/data
+
+  agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        AGENT_VERSION: ${AGENT_VERSION:-local}
+    # The deploy (deploy/bin/support-agent-deploy) builds support-agent:<commit> and sets
+    # AGENT_VERSION in compose.env; "local" is the hand-built image.
+    image: support-agent:${AGENT_VERSION:-local}
+    restart: always
+    depends_on: [rails, redis]
+    # SIGTERM stops new webhooks (Chatwoot opens those for people) and finishes queued turns.
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "5"}
+    environment:
+      # The launch switch: "draft" (private notes only) or "public" (automatic replies are sent).
+      # Set AGENT_MODE in compose.env to go public; anything else refuses to start.
+      AGENT_MODE: ${AGENT_MODE:-draft}
+      # Staging testing only: "all" or a comma list of account tools whose answers are sent
+      # automatically in public mode. The agent refuses to start with it set for any platform
+      # other than staging.example.com.
+      AGENT_PUBLIC_ACCOUNT_TOOLS: ${AGENT_PUBLIC_ACCOUNT_TOOLS:-}
+      # Ships JSON records to Cloud Logging (30-day retention, owner alerts). Set to "on" in
+      # compose.env once the VM's service account can write logs.
+      AGENT_CLOUD_LOGGING: ${AGENT_CLOUD_LOGGING:-off}
+      # Latency: the prompt and tools are cached on Gemini for this many seconds (0 = off), and the
+      # policy list is reused for this many seconds, which bounds how long a publish takes to apply.
+      AGENT_GEMINI_CACHE_SECONDS: ${AGENT_GEMINI_CACHE_SECONDS:-3600}
+      AGENT_POLICY_CACHE_SECONDS: ${AGENT_POLICY_CACHE_SECONDS:-60}
+      # staging test uses https://staging.example.com; the selected
+      # endpoint is explicit so a later production cutover is a reviewed change.
+      SUPPORT_PLATFORM_URL: ${SUPPORT_PLATFORM_URL:?set in compose.env}
+      SUPPORT_PLATFORM_SECRET_FILE: /run/secrets/platform_agent_secret
+      CHATWOOT_URL: http://rails:3000
+      CHATWOOT_ACCOUNT_ID: ${CHATWOOT_ACCOUNT_ID:?set in compose.env}
+      CHATWOOT_HUMAN_TEAM_ID: ${CHATWOOT_HUMAN_TEAM_ID:?set in compose.env}
+      # Database 1: Chatwoot uses 0, so the kill switch and counters never collide with its keys.
+      AGENT_REDIS_URL: redis://redis:6379/1
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      CHATWOOT_BOT_TOKEN_FILE: /run/secrets/chatwoot_bot_token
+      CHATWOOT_READER_TOKEN_FILE: /run/secrets/chatwoot_reader_token
+      CHATWOOT_WEBHOOK_SECRET_FILE: /run/secrets/chatwoot_webhook_secret
+      SUPPORT_GEMINI_KEY_FILE: /run/secrets/gemini_api_key
+    secrets: [redis_password, chatwoot_bot_token, chatwoot_reader_token, chatwoot_webhook_secret, gemini_api_key, platform_agent_secret]
+    mem_limit: 512m
+    cpu_shares: 256
+
+secrets:
+  postgres_password: {file: /etc/support/secrets/postgres_password}
+  redis_password: {file: /etc/support/secrets/redis_password}
+  chatwoot_bot_token: {file: /etc/support/secrets/chatwoot_bot_token}
+  chatwoot_reader_token: {file: /etc/support/secrets/chatwoot_reader_token}
+  chatwoot_webhook_secret: {file: /etc/support/secrets/chatwoot_webhook_secret}
+  gemini_api_key: {file: /etc/support/secrets/gemini_api_key}
+  platform_agent_secret: {file: /etc/support/secrets/platform_agent_secret}
+
+volumes:
+  chatwoot_storage:
+  postgres_data:
+  redis_data:

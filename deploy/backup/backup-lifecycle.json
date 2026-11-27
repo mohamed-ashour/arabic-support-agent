@@ -1,0 +1,11 @@
+{
+  "rule": [
+    {
+      "action": {"type": "Delete"},
+      "condition": {
+        "age": 400,
+        "matchesPrefix": ["walg/basebackups_005/", "walg/wal_005/"]
+      }
+    }
+  ]
+}

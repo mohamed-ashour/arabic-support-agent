@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Chatwoot documents configuration backup separately from its PostgreSQL dump.
+# Run as root after initial setup and whenever these files change.
+set -Eeuo pipefail
+umask 077
+
+readonly STATE=/var/lib/support-backup
+readonly KEY=/etc/support/secrets/walg_gcs
+install -d -o root -g root -m 0700 "$STATE"
+archive="$(mktemp "$STATE/config.XXXXXXXX.tar.gz")"
+response="$(mktemp "$STATE/config-response.XXXXXXXX")"
+auth_config="$(mktemp "$STATE/config-auth.XXXXXXXX")"
+trap 'rm -f "$archive" "$response" "$auth_config"' EXIT
+
+# The GCS service-account keys and SSH probe key can be regenerated; do not copy
+# them into the archive. Include future application secrets automatically.
+tar -C / -czf "$archive" \
+  --exclude=etc/support/secrets/walg_gcs \
+  --exclude=etc/support/secrets/chatwoot_gcs \
+  --exclude=etc/support/backup-probe.key \
+  etc/support
+
+name="config/$(date -u +%Y%m%dT%H%M%SZ)-$(cat /proc/sys/kernel/random/uuid).tar.gz"
+token="$(CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$KEY" gcloud auth print-access-token)"
+printf 'header = "Authorization: Bearer %s"\n' "$token" >"$auth_config"
+unset token
+# gcloud storage cp first reads destination metadata and fails under objectCreator.
+# The documented JSON media-upload API needs only storage.objects.create.
+code="$(curl -sS --connect-timeout 10 --max-time 120 -o "$response" -w '%{http_code}' \
+  --config "$auth_config" -H 'Content-Type: application/gzip' \
+  --request POST --upload-file "$archive" \
+  "https://storage.googleapis.com/upload/storage/v1/b/chatwoot-backups/o?uploadType=media&name=$name&ifGenerationMatch=0")"
+[[ "$code" == 200 ]] || { echo "configuration upload failed: HTTP $code" >&2; exit 1; }
+python3 - "$response" "$name" <<'PY'
+import json
+import sys
+
+obj = json.load(open(sys.argv[1]))
+if obj.get("name") != sys.argv[2] or not obj.get("generation"):
+    raise SystemExit("GCS did not confirm the configuration archive")
+PY
+echo "config backup: $name sha256=$(sha256sum "$archive" | cut -d' ' -f1)"

@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Deploy one exact commit of the agent service to support-prod.
+#
+# The pattern: serialized by a lock, accepts only the SHA that origin/main points at when
+# fetched here, builds the new image before touching the running one, restarts ONLY the agent
+# container (Chatwoot, Postgres and Redis are never recreated), waits for the new container to be
+# healthy and to report that SHA, and restores the previous image if it does not.
+#
+# Installed as /usr/local/sbin/support-agent-deploy (root 750); run by github_deploy via sudo.
+set -Eeuo pipefail
+
+readonly SHA="${1:-}"
+readonly ROOT_DIR=/srv/support
+readonly REPOSITORY_DIR="$ROOT_DIR/repository.git"
+readonly RELEASES_DIR="$ROOT_DIR/releases"
+readonly RELEASE_DIR="$RELEASES_DIR/$SHA"
+readonly COMPOSE_ENV=/etc/support/compose.env
+readonly PROJECT=support
+readonly IMAGE=support-agent
+readonly LOCK_FILE=/run/lock/support-deploy.lock
+readonly REPO_URL=git@github.com/OWNER/arabic-support-agent
+readonly REPO_SSH_COMMAND="ssh -i /home/github_deploy/.ssh/support-agent-repository -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "A full 40-character commit SHA is required." >&2
+  exit 64
+fi
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "Another agent deployment is already running." >&2
+  exit 75
+fi
+
+if [[ ! -f "$COMPOSE_ENV" ]]; then
+  echo "$COMPOSE_ENV is missing." >&2
+  exit 78
+fi
+PREVIOUS_VERSION="$(sed -n 's/^AGENT_VERSION=\([0-9a-f]\{40\}\)$/\1/p' "$COMPOSE_ENV" | tail -n 1)"
+# Before the first automated deploy the running image is the hand-built one.
+readonly PREVIOUS_VERSION="${PREVIOUS_VERSION:-local}"
+
+git_as_deploy() {
+  sudo -u github_deploy -H env GIT_SSH_COMMAND="$REPO_SSH_COMMAND" git "$@"
+}
+
+# Compose with a given image version and compose file. --no-deps keeps every other service as it is.
+compose() {
+  local version="$1" file="$2"
+  shift 2
+  AGENT_VERSION="$version" docker compose -p "$PROJECT" --env-file "$COMPOSE_ENV" -f "$file" "$@"
+}
+
+# "<version> <store>" from the running container's /healthz.
+running_state() {
+  compose "$1" "$2" exec -T agent python -c \
+    "import json,urllib.request; h=json.load(urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)); print(h['version'], h['store'])" \
+    2>/dev/null || true
+}
+
+# Healthy by Docker's own check, serving the expected commit, and able to reach Redis (without
+# it the kill switch reads as off and the new version would silently do nothing).
+healthy() {
+  local version="$1" file="$2" i id status
+  for ((i = 1; i <= 30; i++)); do
+    id="$(compose "$version" "$file" ps -q agent 2>/dev/null || true)"
+    status="$(docker inspect --format '{{.State.Health.Status}}' "$id" 2>/dev/null || true)"
+    if [[ "$status" == healthy && "$(running_state "$version" "$file")" == "$version ok" ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+restore_previous() {
+  local file="$RELEASE_DIR/deploy/docker-compose.yml"
+  if [[ "$PREVIOUS_VERSION" != local && -f "$RELEASES_DIR/$PREVIOUS_VERSION/deploy/docker-compose.yml" ]]; then
+    file="$RELEASES_DIR/$PREVIOUS_VERSION/deploy/docker-compose.yml"
+  fi
+  echo "Restoring the previous agent image ($PREVIOUS_VERSION)." >&2
+  compose "$PREVIOUS_VERSION" "$file" up -d --no-deps --no-build agent
+  if [[ "$PREVIOUS_VERSION" != local ]] && ! healthy "$PREVIOUS_VERSION" "$file"; then
+    echo "The previous image did not come back healthy either: detach the AgentBot (runbook)." >&2
+  fi
+}
+
+mkdir -p "$RELEASES_DIR"
+if [[ ! -f "$REPOSITORY_DIR/config" ]]; then
+  repository_tmp="$(mktemp -d "$ROOT_DIR/.repository.XXXXXX")"
+  chown github_deploy:github_deploy "$repository_tmp"
+  git_as_deploy clone --bare "$REPO_URL" "$repository_tmp/repository.git"
+  mv "$repository_tmp/repository.git" "$REPOSITORY_DIR"
+  chmod 700 "$REPOSITORY_DIR"
+  rmdir "$repository_tmp"
+fi
+
+git_as_deploy --git-dir="$REPOSITORY_DIR" fetch --prune origin '+refs/heads/main:refs/remotes/origin/main'
+readonly MAIN_SHA="$(git_as_deploy --git-dir="$REPOSITORY_DIR" rev-parse refs/remotes/origin/main)"
+if [[ "$MAIN_SHA" != "$SHA" ]]; then
+  echo "Refusing deploy: $SHA is not current origin/main ($MAIN_SHA)." >&2
+  exit 65
+fi
+
+if [[ ! -d "$RELEASE_DIR" ]]; then
+  release_tmp="$(mktemp -d "$RELEASES_DIR/.${SHA}.XXXXXX")"
+  git_as_deploy --git-dir="$REPOSITORY_DIR" archive "$SHA" | tar -x -C "$release_tmp"
+  chown -R root:root "$release_tmp"
+  mv "$release_tmp" "$RELEASE_DIR"
+fi
+readonly COMPOSE_FILE="$RELEASE_DIR/deploy/docker-compose.yml"
+
+# Build first: a build failure leaves the running agent untouched.
+docker build -f "$RELEASE_DIR/deploy/Dockerfile" --build-arg "AGENT_VERSION=$SHA" -t "$IMAGE:$SHA" "$RELEASE_DIR"
+
+# Switch: only the agent container is recreated.
+if ! compose "$SHA" "$COMPOSE_FILE" up -d --no-deps --no-build agent || ! healthy "$SHA" "$COMPOSE_FILE"; then
+  echo "The new agent did not become healthy on $SHA." >&2
+  compose "$SHA" "$COMPOSE_FILE" logs --no-color --tail 40 agent >&2 || true
+  restore_previous
+  exit 1
+fi
+
+tmp_env="$(mktemp /etc/support/compose.env.XXXXXX)"
+chmod 600 "$tmp_env"
+awk -v sha="$SHA" '
+  BEGIN { replaced = 0 }
+  /^AGENT_VERSION=/ { print "AGENT_VERSION=" sha; replaced = 1; next }
+  { print }
+  END { if (!replaced) print "AGENT_VERSION=" sha }
+' "$COMPOSE_ENV" >"$tmp_env"
+chown root:root "$tmp_env"
+mv "$tmp_env" "$COMPOSE_ENV"
+
+# Keep the three newest releases (the running one included) and their images.
+mapfile -t old_releases < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -nr | tail -n +4 | awk '{print $2}')
+for old_sha in "${old_releases[@]:-}"; do
+  [[ "$old_sha" =~ ^[0-9a-f]{40}$ && "$old_sha" != "$SHA" ]] || continue
+  rm -rf -- "${RELEASES_DIR:?}/$old_sha"
+  docker image rm "$IMAGE:$old_sha" >/dev/null 2>&1 || true
+done
+
+echo "Deployed $SHA; previous was $PREVIOUS_VERSION."

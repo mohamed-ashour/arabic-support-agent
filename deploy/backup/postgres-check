@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Read-only checks: recent base backup, archive settings, and stalled .ready WAL files.
+set -uo pipefail
+
+readonly STATE=/var/lib/support-backup
+readonly CONTAINER=support-postgres-1
+fail=0
+
+if [[ ! -s "$STATE/last-full" ]] ||
+   [[ -z "$(find "$STATE/last-full" -mmin -1560 2>/dev/null)" ]]; then
+  echo 'no completed Postgres full base backup in the last 26 hours' >&2
+  fail=1
+fi
+
+settings="$(docker exec "$CONTAINER" psql -U postgres -d chatwoot_production -Atc \
+  'show archive_mode; show archive_command;' 2>/dev/null)" || {
+    echo 'cannot query Postgres archive settings' >&2
+    exit 1
+  }
+if [[ "$settings" != $'on\nwal-g wal-push %p && touch /var/lib/wal-g-spool/.ready/%f' ]]; then
+  echo "Postgres archiving is not configured as expected: $settings" >&2
+  fail=1
+fi
+
+readonly SPOOL="$STATE/spool"
+if [[ -n "$(find "$SPOOL/.ready" -maxdepth 1 -type f -mmin +15 -print -quit 2>/dev/null)" ]]; then
+  echo 'a locally archived WAL segment has waited over 15 minutes for offsite upload' >&2
+  fail=1
+fi
+if [[ -n "$(find "$SPOOL/walg/basebackups_005" -mindepth 1 -maxdepth 1 -type d -mmin +1560 -print -quit 2>/dev/null)" ]]; then
+  echo 'an incomplete local base backup has waited over 26 hours' >&2
+  fail=1
+fi
+free_kib="$(df -Pk "$SPOOL" 2>/dev/null | awk 'NR==2 {print $4}')"
+if [[ ! "$free_kib" =~ ^[0-9]+$ ]] || (( free_kib < 31457280 )); then
+  echo 'backup spool filesystem has under 30 GiB free or cannot be inspected' >&2
+  fail=1
+fi
+
+ready="$(docker exec -u postgres "$CONTAINER" sh -c \
+  'find /var/lib/postgresql/data/pg_wal/archive_status -name "*.ready" -mmin +15 -print -quit' \
+  2>/dev/null)" || {
+    echo 'cannot inspect pending WAL archives' >&2
+    exit 1
+  }
+if [[ -n "$ready" ]]; then
+  echo "WAL archive is stalled: $ready" >&2
+  fail=1
+fi
+
+if (( fail == 0 )); then
+  echo "$(date -u +%FT%TZ) Postgres backup-check ok"
+fi
+exit "$fail"

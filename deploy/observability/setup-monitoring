@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Cloud Logging and Monitoring for the agent. Run from an admin workstation, as the project owner, after
+# approving this exact operation (../../AGENTS.md):
+#
+#   deploy/observability/setup-monitoring OWNER_EMAIL          # checks, then creates
+#   deploy/observability/setup-monitoring OWNER_EMAIL --check  # read-only checks only
+#
+# 1. Read-only: the VM's service account, its logging.write scope, roles/logging.logWriter, and
+#    the _Default log bucket's 30-day retention (which is what keeps traces 30 days).
+# 2. Creates one email notification channel and three log-match alert policies. Re-running skips
+#    whatever already exists by display name. Nothing here touches the VM.
+set -Eeuo pipefail
+
+readonly PROJECT=your-project ZONE=me-central2-a VM=support-prod
+readonly EMAIL="${1:-}" MODE="${2:-create}"
+readonly DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! "$EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]]; then
+  echo "Usage: setup-monitoring OWNER_EMAIL [--check]" >&2
+  exit 64
+fi
+
+account="$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(serviceAccounts[0].email)')"
+scopes="$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" --format='value(serviceAccounts[0].scopes)')"
+echo "VM service account: ${account:-NONE}"
+problems=0
+if [[ -z "$account" ]]; then
+  echo "  ✗ the VM has no service account; the agent cannot write logs" ; problems=1
+fi
+if [[ "$scopes" != *logging.write* && "$scopes" != *cloud-platform* ]]; then
+  echo "  ✗ scope logging.write missing (changing scopes needs the VM stopped)"; problems=1
+else
+  echo "  ✓ logging.write scope"
+fi
+roles="$(gcloud projects get-iam-policy "$PROJECT" --flatten='bindings[].members' \
+  --filter="bindings.members:serviceAccount:$account" --format='value(bindings.role)')"
+if grep -qxE 'roles/(logging\.logWriter|logging\.admin|editor|owner)' <<<"$roles"; then
+  echo "  ✓ can write log entries ($(tr '\n' ' ' <<<"$roles"))"
+else
+  echo "  ✗ no roles/logging.logWriter. roles/editor cannot grant it: ask a project Owner to run"
+  echo "      gcloud projects add-iam-policy-binding $PROJECT --member=serviceAccount:$account --role=roles/logging.logWriter"
+  problems=1
+fi
+retention="$(gcloud logging buckets describe _Default --location=global --project "$PROJECT" --format='value(retentionDays)')"
+if [[ "$retention" == 30 ]]; then
+  echo "  ✓ _Default log bucket keeps 30 days"
+else
+  echo "  ✗ _Default retention is ${retention:-unknown} days, not 30"; problems=1
+fi
+[[ "$MODE" == --check ]] && exit "$problems"
+if (( problems )); then
+  echo "Fix the ✗ items first; the alert policies would never fire." >&2
+  exit 1
+fi
+
+# The Monitoring REST API rather than `gcloud beta/alpha monitoring`, which need extra SDK
+# components. The access token travels in an environment variable, never on a command line.
+MONITORING_TOKEN="$(gcloud auth print-access-token)" python3 - "$PROJECT" "$EMAIL" "$DIR" <<'PY'
+import json, os, sys, urllib.parse, urllib.request
+from pathlib import Path
+
+project, email, folder = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+base = f"https://monitoring.googleapis.com/v3/projects/{project}"
+headers = {"Authorization": "Bearer " + os.environ["MONITORING_TOKEN"], "Content-Type": "application/json"}
+
+def call(method, path, body=None, query=None):
+    url = base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+    data = json.dumps(body).encode() if body is not None else None
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=headers)) as r:
+        return json.load(r)
+
+channels = call("GET", "/notificationChannels", query={"filter": 'type="email"'}).get("notificationChannels", [])
+channel = next((c["name"] for c in channels if c.get("labels", {}).get("email_address") == email), None)
+if channel is None:
+    channel = call("POST", "/notificationChannels", {"type": "email", "displayName": "Support agent owner",
+                                                     "labels": {"email_address": email}})["name"]
+    print(f"created channel {channel} (Google emails a confirmation)")
+else:
+    print(f"channel exists: {channel}")
+
+existing = {p["displayName"] for p in call("GET", "/alertPolicies").get("alertPolicies", [])}
+for file in sorted(folder.glob("policy-*.json")):
+    policy = json.loads(file.read_text())
+    if policy["displayName"] in existing:
+        print(f"exists: {policy['displayName']}")
+        continue
+    policy["notificationChannels"] = [channel]
+    print(f"created: {policy['displayName']} -> {call('POST', '/alertPolicies', policy)['name']}")
+PY
+echo "Next: set AGENT_CLOUD_LOGGING=on in /etc/support/compose.env and redeploy."

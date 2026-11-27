@@ -1,0 +1,24 @@
+{
+  "displayName": "Support agent: alert",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "The agent logged an ALERT",
+      "conditionMatchedLog": {
+        "filter": "logName=\"projects/your-project/logs/support-agent\" AND severity=ALERT AND NOT jsonPayload.kind=\"severe_incident\"",
+        "labelExtractors": {
+          "kind": "EXTRACT(jsonPayload.kind)",
+          "conversation": "EXTRACT(jsonPayload.conversation_id)",
+          "version": "EXTRACT(jsonPayload.version)"
+        }
+      }
+    }
+  ],
+  "alertStrategy": {"notificationRateLimit": {"period": "300s"}, "autoClose": "1800s"},
+  "documentation": {
+    "mimeType": "text/markdown",
+    "subject": "Support agent alert: ${log.extracted_label.kind}",
+    "content": "**Support agent alert: `${log.extracted_label.kind}`** (conversation ${log.extracted_label.conversation}, version ${log.extracted_label.version}).\n\n- `failure_rate`: model or tool calls are failing; the affected conversations were handed to people.\n- `handoff_routing_failed`: Chatwoot did not accept a handoff; that customer may be waiting unseen.\n- `queue_full` / `shutdown_dropped_events`: messages went to people without a draft.\n- `handle_error` / `turn_error` / `dispatch_error`: a bug; the conversation was opened for people.\n\nRunbook: the repository README. Other alerts in the next 5 minutes are not emailed separately; check Logs Explorer."
+  },
+  "notificationChannels": ["CHANNEL"]
+}

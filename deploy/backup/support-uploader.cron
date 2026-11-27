@@ -1,0 +1,5 @@
+# Install after the WAL upload trial succeeds. The VM timezone is Etc/UTC.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+
+* * * * * root /usr/local/sbin/backup-upload >>/var/log/support-backup/uploader.log 2>&1

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# The only thing the GitHub Actions key can do on this VM: ask for one exact commit to be deployed.
+# Installed as /usr/local/sbin/support-agent-forced-command and named in github_deploy's
+# authorized_keys with restrict,command="...".
+set -euo pipefail
+
+original_command="${SSH_ORIGINAL_COMMAND:-}"
+if [[ "$original_command" =~ ^deploy[[:space:]]([0-9a-f]{40})$ ]]; then
+  exec sudo -n /usr/local/sbin/support-agent-deploy "${BASH_REMATCH[1]}"
+fi
+
+echo "Unsupported deploy command." >&2
+exit 64

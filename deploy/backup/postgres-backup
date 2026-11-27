@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Daily full base backup. Install as root:root 0750 on support-prod.
+set -Eeuo pipefail
+
+readonly ROOT=/srv/support
+readonly ENV=/etc/support/compose.env
+readonly STATE=/var/lib/support-backup
+readonly COMPOSE=(docker compose -p support --env-file "$ENV"
+  -f "$ROOT/deploy/docker-compose.yml"
+  -f "$ROOT/deploy/backup/docker-compose.walg.yml")
+
+install -d -o root -g root -m 0700 "$STATE"
+started="$(mktemp "$STATE/backup-start.XXXXXXXX")"
+trap 'rm -f "$started"' EXIT
+exec 9>/run/lock/postgres-backup.lock
+flock -n 9 || { echo 'another Postgres backup is running' >&2; exit 75; }
+
+free_kib="$(df -Pk "$STATE/spool" | awk 'NR==2 {print $4}')"
+data_kib="$("${COMPOSE[@]}" exec -T -u postgres postgres \
+  du -sk /var/lib/postgresql/data | awk '{print $1}')"
+if [[ ! "$free_kib" =~ ^[0-9]+$ || ! "$data_kib" =~ ^[0-9]+$ ]] ||
+   (( free_kib < data_kib + 31457280 )); then
+  echo 'insufficient spool space for one full Postgres backup plus 30 GiB headroom' >&2
+  exit 1
+fi
+
+"${COMPOSE[@]}" exec -T -u postgres postgres wal-g backup-push /var/lib/postgresql/data
+# The offsite marker is written by backup-upload only after GCS confirms every
+# completed backup object and the stop sentinel. Release the local-backup lock so
+# the uploader can inspect the finalized backup tree.
+flock -u 9
+/usr/local/sbin/backup-upload --wait
+[[ "$STATE/last-full" -nt "$started" ]] || {
+  echo 'the new full backup was not confirmed offsite' >&2
+  exit 1
+}
+echo "$(cat "$STATE/last-full") Postgres full base backup offsite"

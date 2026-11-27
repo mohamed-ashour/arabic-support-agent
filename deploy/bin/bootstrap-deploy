@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# One-time setup on support-prod so GitHub Actions can deploy the agent.
+# Needs the owner's approval of this exact operation before it is run (../../AGENTS.md).
+#
+#   sudo deploy/bin/bootstrap-deploy /path/to/github-actions-support-deploy.pub
+#
+# Creates a local github_deploy account whose only SSH capability is the forced command, installs
+# the deploy scripts, and a read-only key for fetching this repository from GitHub. It changes no
+# running container. Safe to re-run.
+set -Eeuo pipefail
+
+readonly CI_PUBLIC_KEY_FILE="${1:-}"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Published at https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+readonly GITHUB_ED25519='SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU'
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run this command as root." >&2
+  exit 77
+fi
+if [[ ! -f "$CI_PUBLIC_KEY_FILE" ]] || ! ssh-keygen -lf "$CI_PUBLIC_KEY_FILE" >/dev/null; then
+  echo "Usage: bootstrap-deploy /path/to/ci-public-key.pub" >&2
+  exit 64
+fi
+
+# Local account, not metadata-managed, so the guest agent never rewrites its keys.
+if ! id github_deploy >/dev/null 2>&1; then
+  useradd -m -s /bin/bash -c 'Support agent GitHub deploy' github_deploy
+fi
+passwd -l github_deploy >/dev/null
+install -d -o github_deploy -g github_deploy -m 700 /home/github_deploy/.ssh
+
+install -o root -g root -m 755 "$SCRIPT_DIR/support-agent-forced-command" /usr/local/sbin/support-agent-forced-command
+install -o root -g root -m 750 "$SCRIPT_DIR/support-agent-deploy" /usr/local/sbin/support-agent-deploy
+
+printf 'restrict,command="/usr/local/sbin/support-agent-forced-command" %s\n' "$(cat "$CI_PUBLIC_KEY_FILE")" \
+  | install -o github_deploy -g github_deploy -m 600 /dev/stdin /home/github_deploy/.ssh/authorized_keys
+
+if [[ ! -f /home/github_deploy/.ssh/support-agent-repository ]]; then
+  sudo -u github_deploy ssh-keygen -q -t ed25519 -N '' \
+    -C 'support-prod-read-only' -f /home/github_deploy/.ssh/support-agent-repository
+fi
+
+known_hosts_tmp="$(mktemp)"
+ssh-keyscan -p 443 -t ed25519 ssh.github.com >"$known_hosts_tmp" 2>/dev/null
+if [[ "$(ssh-keygen -lf "$known_hosts_tmp" -E sha256 | awk '{print $2}')" != "$GITHUB_ED25519" ]]; then
+  echo "GitHub host-key fingerprint validation failed." >&2
+  rm -f "$known_hosts_tmp"
+  exit 1
+fi
+install -o github_deploy -g github_deploy -m 600 "$known_hosts_tmp" /home/github_deploy/.ssh/known_hosts
+rm -f "$known_hosts_tmp"
+install -o github_deploy -g github_deploy -m 600 /dev/stdin /home/github_deploy/.ssh/config <<'SSH'
+Host github.com
+  HostName ssh.github.com
+  Port 443
+SSH
+
+install -d -o root -g root -m 755 /srv/support/releases
+
+# Validate the drop-in before it is installed: a malformed one breaks sudo for every account.
+sudoers_tmp="$(mktemp)"
+printf '%s\n' 'github_deploy ALL=(root) NOPASSWD: /usr/local/sbin/support-agent-deploy *' >"$sudoers_tmp"
+visudo -cf "$sudoers_tmp"
+install -o root -g root -m 440 "$sudoers_tmp" /etc/sudoers.d/github-deploy-support-agent
+rm -f "$sudoers_tmp"
+visudo -c >/dev/null
+
+echo "Bootstrap complete. Add this READ-ONLY deploy key to github.com/OWNER/arabic-support-agent:"
+cat /home/github_deploy/.ssh/support-agent-repository.pub
